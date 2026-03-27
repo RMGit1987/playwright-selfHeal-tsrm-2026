@@ -1,0 +1,3 @@
+display_name: Playwright Auto-Heal Framework
+short_description: Maintain resilient Playwright tests with built-in self-heal and rerun patterns.
+default_prompt: Help me extend or troubleshoot the Playwright auto-heal framework in this repository.

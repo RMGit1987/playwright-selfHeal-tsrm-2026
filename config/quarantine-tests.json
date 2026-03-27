@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "tests": [
+    {
+      "id": "demo-resilient-login",
+      "titlePattern": "Resilient auth: login succeeds even when the primary selectors drift",
+      "reason": "Example quarantine metadata entry for the auto-heal demo test.",
+      "owner": "framework-owner",
+      "issue": "PORTFOLIO-DEMO-1",
+      "enabled": true
+    }
+  ]
+}

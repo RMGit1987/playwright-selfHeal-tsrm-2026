@@ -1,0 +1,316 @@
+name: Playwright Auto-Heal Framework
+
+on:
+  workflow_dispatch:
+    inputs:
+      subset:
+        description: Test subset to run
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - smoke
+          - regression
+          - critical
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  prepare_shared_state:
+    name: Prepare Shared State
+    runs-on: ubuntu-latest
+    outputs:
+      grep_pattern: ${{ steps.subset.outputs.grep_pattern }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Resolve test subset
+        id: subset
+        shell: bash
+        run: |
+          subset="${{ github.event.inputs.subset || 'full' }}"
+          case "$subset" in
+            smoke) echo "grep_pattern=@smoke" >> "$GITHUB_OUTPUT" ;;
+            regression) echo "grep_pattern=@regression" >> "$GITHUB_OUTPUT" ;;
+            critical) echo "grep_pattern=@critical" >> "$GITHUB_OUTPUT" ;;
+            *) echo "grep_pattern=" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare shared seeded auth state
+        run: npm run prepare:shared-auth
+
+      - name: Upload shared runtime seed
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-runtime-seed
+          path: playwright/.seed/notes-user.json
+          retention-days: 7
+
+  main_shards:
+    name: Main Shard ${{ matrix.shard.label }}
+    needs: prepare_shared_state
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { index: 1, total: 2, label: '1-of-2' }
+          - { index: 2, total: 2, label: '2-of-2' }
+    env:
+      PW_RUN_ID: main-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard.label }}
+      AUTO_HEAL: '0'
+      PW_GREP: ${{ needs.prepare_shared_state.outputs.grep_pattern }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download shared runtime seed
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-runtime-seed
+          path: playwright/.seed
+
+      - name: Install Playwright Browsers
+        run: npx playwright install --with-deps
+
+      - name: Run shard
+        id: run_main
+        continue-on-error: true
+        run: npm run test:ci:shard -- --shard=${{ matrix.shard.index }}/${{ matrix.shard.total }}
+
+      - name: Build shard summary
+        if: ${{ !cancelled() }}
+        id: shard_summary
+        run: node scripts/ci/build-run-summary.js --run-dir "test-results/run-${PW_RUN_ID}" --label "Main Shard ${{ matrix.shard.label }}"
+
+      - name: Extract failed tests for rerun
+        if: ${{ !cancelled() }}
+        id: extract_failed
+        run: node scripts/ci/extract-failed-tests.js --run-dir "test-results/run-${PW_RUN_ID}" --output-file "test-results/run-${PW_RUN_ID}/failed-tests.txt"
+
+      - name: Publish shard summary to job
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cat "test-results/run-${PW_RUN_ID}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload shard run artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-shard-run-${{ matrix.shard.label }}
+          path: test-results/run-${{ env.PW_RUN_ID }}
+          retention-days: 30
+
+      - name: Upload failed-list shard artifact
+        if: ${{ !cancelled() && steps.extract_failed.outputs.failed_test_count != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-list-${{ matrix.shard.label }}
+          path: test-results/run-${{ env.PW_RUN_ID }}/failed-tests.txt
+          retention-days: 7
+
+  prepare_rerun:
+    name: Prepare Auto-Heal Rerun
+    needs: [prepare_shared_state, main_shards]
+    if: ${{ !cancelled() && always() }}
+    runs-on: ubuntu-latest
+    outputs:
+      failed_test_count: ${{ steps.combine.outputs.failed_test_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all shard failed lists
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: failed-list-*
+          path: failed-lists
+          merge-multiple: true
+
+      - name: Combine failed tests into one rerun list
+        id: combine
+        run: node scripts/ci/combine-failed-tests.js --input-dir failed-lists --output-file rerun-input/failed-tests.txt
+
+      - name: Upload rerun input list
+        if: ${{ steps.combine.outputs.failed_test_count != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rerun-input
+          path: rerun-input/failed-tests.txt
+          retention-days: 7
+
+  auto_heal_rerun:
+    name: Auto-Heal Rerun
+    needs: [prepare_shared_state, prepare_rerun]
+    if: ${{ needs.prepare_rerun.outputs.failed_test_count != '0' }}
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    env:
+      PW_RUN_ID: rerun-${{ github.run_id }}-${{ github.run_attempt }}
+      AUTO_HEAL: '1'
+      PW_WORKERS: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download shared runtime seed
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-runtime-seed
+          path: playwright/.seed
+
+      - name: Install Playwright Browsers
+        run: npx playwright install --with-deps
+
+      - name: Download failed-test list
+        uses: actions/download-artifact@v4
+        with:
+          name: rerun-input
+          path: rerun-input
+
+      - name: Run failed tests with auto-heal enabled
+        id: rerun_tests
+        continue-on-error: true
+        run: npx playwright test --workers=1 --test-list rerun-input/failed-tests.txt
+
+      - name: Build rerun summary
+        if: ${{ !cancelled() }}
+        id: rerun_summary
+        run: node scripts/ci/build-run-summary.js --run-dir "test-results/run-${PW_RUN_ID}" --label "Auto-Heal Rerun" --mode quarantine-autoheal
+
+      - name: Publish rerun summary to job
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cat "test-results/run-${PW_RUN_ID}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rerun artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-heal-rerun
+          path: test-results/run-${{ env.PW_RUN_ID }}
+          retention-days: 30
+
+  merge_blob_reports:
+    name: Merge Blob Reports
+    needs: [main_shards, prepare_rerun, auto_heal_rerun]
+    if: ${{ !cancelled() && always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: main-shard-run-*
+          path: shard-runs
+          merge-multiple: true
+
+      - name: Download rerun artifact
+        if: ${{ needs.prepare_rerun.outputs.failed_test_count != '0' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: auto-heal-rerun
+          path: rerun-run
+
+      - name: Gather blob zip files
+        shell: bash
+        run: |
+          mkdir -p merged-blob-input
+          find shard-runs -path '*/blob-report/*' -type f -name '*.zip' -exec cp {} merged-blob-input/ \; || true
+          find rerun-run -path '*/blob-report/*' -type f -name '*.zip' -exec cp {} merged-blob-input/ \; || true
+          ls -la merged-blob-input
+
+      - name: Merge Playwright blob reports into HTML
+        if: ${{ hashFiles('merged-blob-input/*.zip') != '' }}
+        run: npx playwright merge-reports --reporter html ./merged-blob-input
+
+      - name: Upload merged HTML report
+        if: ${{ hashFiles('playwright-report/**') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: merged-playwright-html-report
+          path: playwright-report
+          retention-days: 30
+
+  regression_summary:
+    name: Regression Summary
+    runs-on: ubuntu-latest
+    needs: [prepare_shared_state, main_shards, prepare_rerun, auto_heal_rerun, merge_blob_reports]
+    if: ${{ !cancelled() && always() }}
+    steps:
+      - name: Download main shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: main-shard-run-*
+          path: main-shard-runs
+          merge-multiple: true
+
+      - name: Download rerun artifacts
+        if: ${{ needs.prepare_rerun.outputs.failed_test_count != '0' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: auto-heal-rerun
+          path: auto-heal-rerun
+
+      - name: Publish consolidated summary
+        shell: bash
+        run: |
+          echo "## Consolidated Result" >> "$GITHUB_STEP_SUMMARY"
+          find main-shard-runs -name summary.md -print | sort | while read file; do
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            cat "$file" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [ -f auto-heal-rerun/summary.md ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            cat auto-heal-rerun/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "No auto-heal rerun was required." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Fail workflow when rerun still needs manual intervention
+        shell: bash
+        run: |
+          if [ -f auto-heal-rerun/summary.json ]; then
+            node -e "const fs=require('fs'); const summary=JSON.parse(fs.readFileSync('auto-heal-rerun/summary.json','utf8')); process.exit(summary.manualInterventionTests?.length ? 1 : 0);"
+          elif [ "${{ needs.prepare_rerun.outputs.failed_test_count }}" != "0" ]; then
+            echo "Rerun artifacts were expected but missing."
+            exit 1
+          else
+            exit 0
+          fi
